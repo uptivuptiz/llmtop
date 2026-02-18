@@ -14,20 +14,15 @@ import select # For non-blocking keyboard input
 import tty
 import termios
 
-# Import Apple Silicon GPU utilities (optional)
+# Import GPU backend manager
 try:
-    from . import gpu_utils
+    from .gpu_backends import get_backend_manager, BackendManager
 except ImportError:
     try:
-        import gpu_utils
+        from gpu_backends import get_backend_manager, BackendManager
     except ImportError:
-        gpu_utils = None
-
-# Try importing optional dependencies, but don't fail if not there
-try:
-    import GPUtil
-except ImportError:
-    GPUtil = None # Set to None if not installed
+        get_backend_manager = None
+        BackendManager = None
 
 from rich.console import Console
 from rich.table import Table
@@ -61,6 +56,14 @@ class SystemMetricsCollector:
         # Cache initial network counters for rate calculation
         self.last_net_io = psutil.net_io_counters()
         self.last_collection_time = time.monotonic()
+        # Initialize GPU backend manager
+        self.gpu_backend_manager = None
+        if get_backend_manager:
+            try:
+                self.gpu_backend_manager = get_backend_manager()
+                self.gpu_backend_manager.initialize()
+            except Exception as e:
+                logging.debug(f"Failed to initialize GPU backend manager: {e}")
 
     def _get_system_info(self) -> Dict:
         uname = platform.uname()
@@ -116,106 +119,21 @@ class SystemMetricsCollector:
                 "Average Usage": sum(cpu_percent) / len(cpu_percent) if cpu_percent else 0.0
             }
 
-    def _get_apple_silicon_gpu_info(self) -> List[Dict]:
-        """Get Apple Silicon GPU info, using IOReport for real-time load when available."""
-        gpu_info = []
-
-        # Get static info from system_profiler
-        gpu_name = "Apple Silicon GPU"
-        vram = "N/A"
-        try:
-            result = subprocess.run(['system_profiler', 'SPDisplaysDataType'], capture_output=True, text=True, check=True)
-            output = result.stdout
-
-            for line in output.splitlines():
-                stripped = line.strip()
-                # Parse chipset model (e.g., "Chipset Model: Apple M1 Pro")
-                if stripped.startswith("Chipset Model:"):
-                    gpu_name = stripped.split(":", 1)[1].strip()
-                # Parse VRAM info (various formats across macOS versions)
-                elif "VRAM" in stripped and ":" in stripped:
-                    vram = stripped.split(":", 1)[1].strip()
-                # Also check for "Total Number of Cores" as backup GPU identifier
-                elif stripped.startswith("Total Number of Cores:") and gpu_name == "Apple Silicon GPU":
-                    # We found GPU cores but no name yet, keep looking
-                    pass
-        except Exception as e:
-            logging.debug(f"Could not get Apple Silicon GPU info via system_profiler: {e}")
-
-        # Try to get real-time GPU load (no sudo required)
-        gpu_load = "N/A"
-        gpu_mem_used = "N/A"
-        if gpu_utils:
-            try:
-                # Try ioreg first (more reliable on recent macOS)
-                stats = gpu_utils.get_gpu_stats_ioreg()
-                if stats:
-                    if 'usage' in stats:
-                        gpu_load = f"{stats['usage']:.0f}%"
-                    if 'memory_used' in stats:
-                        mem_mb = stats['memory_used'] / (1024 * 1024)
-                        gpu_mem_used = f"{mem_mb:.0f}MB"
-                # Fallback to IOReport if ioreg didn't work
-                elif gpu_utils.is_available():
-                    usage = gpu_utils.get_gpu_usage(sample_duration_ms=50)
-                    if usage is not None:
-                        gpu_load = f"{usage:.1f}%"
-            except Exception as e:
-                logging.debug(f"GPU usage collection failed: {e}")
-
-        gpu_info.append({
-            "ID": 0,
-            "Name": gpu_name,
-            "Load": gpu_load,
-            "Memory Used": gpu_mem_used,
-            "Memory Total": vram if vram != "N/A" else "Unified",
-            "Memory Util": "N/A",  # Not available without powermetrics
-            "Temperature": "N/A",  # Not available without powermetrics
-            "UUID": "apple-silicon",
-            "Type": "Apple"
-        })
-
-        return gpu_info
-
     def _get_gpu_info(self) -> List[Dict]:
-        """Get information about available GPUs (NVIDIA or Apple Silicon)."""
+        """Get information about available GPUs using BackendManager."""
         gpu_info = []
 
-        # 1. Try NVIDIA GPUs using GPUtil
-        if GPUtil: # Check if GPUtil was imported successfully
+        # Use BackendManager to get GPU info
+        if self.gpu_backend_manager:
             try:
-                gpus = GPUtil.getGPUs()
-                for i, gpu in enumerate(gpus):
-                    gpu_info.append({
-                        "ID": gpu.id, # Use gpu.id provided by GPUtil
-                        "Name": gpu.name,
-                        "Load": f"{gpu.load * 100:.1f}%",
-                        "Memory Used": f"{gpu.memoryUsed:.1f}MB",
-                        "Memory Total": f"{gpu.memoryTotal:.1f}MB",
-                        "Memory Util": f"{gpu.memoryUtil * 100:.1f}%",
-                        "Temperature": f"{gpu.temperature}°C" if gpu.temperature is not None else "N/A",
-                        "UUID": gpu.uuid,
-                        "Type": "NVIDIA"
-                    })
+                gpus = self.gpu_backend_manager.get_all_gpus()
                 if gpus:
-                    logging.debug(f"Found {len(gpus)} NVIDIA GPUs via GPUtil.")
-                    return gpu_info # Return immediately if NVIDIA GPUs found
+                    logging.debug(f"Found {len(gpus)} GPU(s) via BackendManager")
+                    return gpus
             except Exception as e:
-                # Log specific GPUtil errors but continue to check for Apple Silicon
-                logging.warning(f"GPUtil error: {str(e)}. Checking for other GPU types.")
+                logging.warning(f"GPU backend manager error: {e}")
 
-        # 2. If no NVIDIA GPUs found OR GPUtil not available, check for Apple Silicon on macOS
-        if not gpu_info and platform.system() == 'Darwin' and platform.machine() == 'arm64':
-            logging.debug("Checking for Apple Silicon GPU.")
-            gpu_info = self._get_apple_silicon_gpu_info()
-            if gpu_info:
-                 logging.debug("Found Apple Silicon GPU info.")
-                 return gpu_info
-
-        # 3. If still no GPU info, return empty list
-        if not gpu_info:
-            logging.debug("No compatible GPUs detected (NVIDIA or Apple Silicon).")
-
+        logging.debug("No compatible GPUs detected")
         return gpu_info
 
 
@@ -853,7 +771,7 @@ class UIComponent:
             table.add_row(str(key), str(value))
         return table
 
-    def _create_table_from_list(self, data: List[Dict], title: str, color: str = "white") -> Table:
+    def _create_table_from_list(self, data: List[Dict], title: str, color: str = "white") -> Any:
         table = Table(box=box.SIMPLE, padding=(0, 0), show_header=True)
 
         if not data:
@@ -877,37 +795,42 @@ class UIComponent:
             col_width = {"PID": 7, "Name": None, "CPU%": 6, "Memory%": 8} # Let Name flex
 
         elif title.lower() == "gpu":
-            # Dynamically select columns based on GPU type and available data
-            gpu_type = data[0].get("Type", "Unknown") if data else "Unknown"
-            has_load = any(gpu.get("Load") != "N/A" for gpu in data)
-            has_mem_util = any(gpu.get("Memory Util") != "N/A" for gpu in data)
-            has_mem_used = any(gpu.get("Memory Used") != "N/A" for gpu in data)
-            has_temp = any(gpu.get("Temperature") != "N/A" for gpu in data)
-
-            if has_mem_util:
-                # NVIDIA with full metrics
-                headers = ["Name", "Load", "Memory Util", "Temperature"]
-                col_styles.update({"Load": "green", "Memory Util": "cyan", "Temperature": "yellow"})
-                col_justify.update({"Load": "right", "Memory Util": "right", "Temperature": "right"})
-                col_width = {"Name": None, "Load": 8, "Memory Util": 12, "Temperature": 8}
-            elif has_load and has_mem_used:
-                # Apple Silicon with ioreg (Load + Memory Used available)
-                headers = ["Name", "Load", "Memory Used"]
-                col_styles.update({"Load": "green", "Memory Used": "cyan"})
-                col_justify.update({"Load": "right", "Memory Used": "right"})
-                col_width = {"Name": None, "Load": 6, "Memory Used": 10}
-            elif has_load:
-                # Apple Silicon with Load only
-                headers = ["Name", "Load", "Memory Total"]
-                col_styles.update({"Load": "green", "Memory Total": "cyan"})
-                col_justify.update({"Load": "right", "Memory Total": "right"})
-                col_width = {"Name": None, "Load": 6, "Memory Total": 10}
-            else:
-                # No real-time data - show static info only
-                headers = ["Name", "Memory Total", "Type"]
-                col_styles.update({"Memory Total": "cyan", "Type": "dim"})
-                col_justify.update({"Memory Total": "right"})
-                col_width = {"Name": None, "Memory Total": 10, "Type": 8}
+            # Create GPU panel with horizontal key-value layout and model as subtitle
+            from rich.console import Group
+            from rich.text import Text
+            
+            gpu_elements = []
+            
+            for i, gpu in enumerate(data):
+                # GPU model as subtitle
+                model_name = gpu.get("type", gpu.get("name", f"GPU {i}"))
+                gpu_elements.append(Text(f"{model_name}", style="bold green"))
+                
+                # Create horizontal table for metrics
+                metrics_table = Table(show_header=False, box=box.SIMPLE, padding=(0, 1))
+                metrics_table.add_column("Key", style="dim", width=15)
+                metrics_table.add_column("Value", style="white")
+                
+                # Add metrics in horizontal layout
+                metrics = [
+                    ("Load:", gpu.get("load", "N/A")),
+                    ("Clock:", gpu.get("clock", "N/A")),
+                    ("VRAM Usage:", gpu.get("memory_util", "N/A")),
+                    ("Total VRAM:", gpu.get("memory_total", "N/A")),
+                    ("VRAM Available:", gpu.get("vram_available", "N/A")),
+                ]
+                
+                for key, value in metrics:
+                    metrics_table.add_row(key, value)
+                
+                gpu_elements.append(metrics_table)
+                
+                # Add spacing between GPUs
+                if i < len(data) - 1:
+                    gpu_elements.append(Text(""))
+            
+            # Return a Group of all GPU elements
+            return Group(*gpu_elements)
 
         elif title.lower() == "disk":
              headers = ["Mountpoint", "Used", "Total", "Percentage"]
@@ -945,7 +868,7 @@ class UIComponent:
         return table
 
 
-    def create_displayable(self, data: Any, title: str, color: str = "white") -> Table:
+    def create_displayable(self, data: Any, title: str, color: str = "white") -> Any:
         """Dispatcher to create the correct table type."""
         if isinstance(data, dict):
             return self._create_table_from_dict(data, title, color)
@@ -1074,8 +997,11 @@ class SystemMonitor:
 
             # Side: conditionally add GPU based on whether data exists
             if has_gpu:
+                # Calculate GPU panel size: header (1) + metrics rows (5) + spacing + multiple GPUs
+                gpu_count = len(gpu_data)
+                gpu_panel_size = min(30, 6 + (gpu_count * 7))  # Base 6 lines + 7 per GPU
                 layout["side"].split_column(
-                    Layout(name="gpu", size=8), # GPU Info - enough for header + 1-2 rows
+                    Layout(name="gpu", size=gpu_panel_size), # GPU Info panel
                     Layout(name="analysis") # Analysis feed takes remaining space
                 )
             else:
@@ -1272,6 +1198,13 @@ class SystemMonitor:
         finally:
             # Always restore terminal settings
             self._restore_keyboard()
+            # Cleanup GPU backend
+            if (self.metrics_collector and 
+                self.metrics_collector.gpu_backend_manager):
+                try:
+                    self.metrics_collector.gpu_backend_manager.cleanup()
+                except Exception as e:
+                    logging.debug(f"Error cleaning up GPU backend: {e}")
 
 
 def main():
